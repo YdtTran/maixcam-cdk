@@ -4,10 +4,28 @@ BIN="$STAGE/stream_webrtc-m2"
 LOG="$STAGE/m2_runtime.log"
 PIDFILE="$STAGE/m2.pid"
 BT_PIDFILE="$STAGE/bt_profile_watch.pid"
+LOCKDIR=/run/maixcam-webrtc-service.lock
+
+acquire_lock() {
+    n=0
+    while ! mkdir "$LOCKDIR" 2>/dev/null; do
+        owner=$(cat "$LOCKDIR/pid" 2>/dev/null || true)
+        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+            rm -rf "$LOCKDIR"
+            continue
+        fi
+        n=$((n + 1))
+        [ "$n" -lt 25 ] || return 1
+        sleep 1
+    done
+    echo "$$" > "$LOCKDIR/pid"
+    trap 'rm -rf "$LOCKDIR"' EXIT INT TERM
+}
 
 prepare_bluetooth_controller() {
     target_mac="6C:16:29:7B:00:D4"
     hciconfig hci0 up >/dev/null 2>&1 || true
+    hciconfig hci0 lp rswitch >/dev/null 2>&1 || true
     hciconfig hci0 voice 0x0060 >/dev/null 2>&1 || true
     if ! hciconfig -a hci0 2>/dev/null | grep -q "SCO MTU: 120:4"; then
         if hcitool -i hci0 con 2>/dev/null | grep -q "eSCO"; then
@@ -25,11 +43,20 @@ connect_bluetooth_mic() {
         return 0
     fi
 
+    if ! pidof bluetoothd >/dev/null 2>&1; then
+        /etc/init.d/S40bluetoothd start >/dev/null 2>&1 || true
+        sleep 1
+    fi
+    if ! pidof bluealsa >/dev/null 2>&1; then
+        /etc/init.d/S41bluealsa restart >/dev/null 2>&1 || true
+        sleep 1
+    fi
+
     prepare_bluetooth_controller
 
     if ! bluetoothctl info "$target_mac" 2>/dev/null | grep -q "Connected: yes"; then
         bluetoothctl connect "$target_mac" >/dev/null 2>&1 || true
-        sleep 2
+        sleep 1
     fi
 
     if ! bluealsa-aplay -L 2>/dev/null | grep -q "DEV=${target_mac},PROFILE=sco"; then
@@ -56,7 +83,7 @@ watch_bluetooth() {
     media_pid=$1
     while kill -0 "$media_pid" 2>/dev/null; do
         connect_bluetooth_mic
-        sleep 5
+        sleep 2
     done
 }
 
@@ -85,7 +112,7 @@ start() {
     fi
 
     # Earbud microphone requires the hands-free audio gateway profile.
-    if ! grep -q -- '-p hfp-ag' /etc/init.d/S41bluealsa; then
+    if ! grep -qE -- '(-p hfp-ag|maix_bluealsa_args)' /etc/init.d/S41bluealsa; then
         cp -p /etc/init.d/S41bluealsa /etc/init.d/S41bluealsa.before-earbud-mic
         sed -i 's/-p a2dp-source/-p a2dp-source -p hfp-ag/' /etc/init.d/S41bluealsa
         restart_bluealsa=1
@@ -177,10 +204,15 @@ case "$1" in
         case "${2:-}" in ''|*[!0-9]*) exit 2 ;; esac
         watch_bluetooth "$2"
         ;;
-    start|stop|status)
+    start|stop)
+        acquire_lock
         "$1"
         ;;
+    status)
+        status
+        ;;
     restart)
+        acquire_lock
         stop
         sleep 1
         start
