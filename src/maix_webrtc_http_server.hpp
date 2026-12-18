@@ -1230,11 +1230,20 @@ private:
                     };
                     request.onsuccess = () => {
                         const database = request.result;
-                        database.onversionchange = () => database.close();
+                        database.onversionchange = () => {
+                            database.close();
+                            recordingDatabasePromise = null;
+                        };
                         resolve(database);
                     };
-                    request.onerror = () => reject(request.error);
-                    request.onblocked = () => reject(new Error('Close other camera tabs and try again.'));
+                    request.onerror = () => {
+                        recordingDatabasePromise = null;
+                        reject(request.error);
+                    };
+                    request.onblocked = () => {
+                        recordingDatabasePromise = null;
+                        reject(new Error('Close other camera tabs and try again.'));
+                    };
                 });
             }
             return recordingDatabasePromise;
@@ -1391,13 +1400,29 @@ private:
                 navigator.storage.persist().catch(() => {});
             }
             const videoElem = document.getElementById('video');
-            if (!videoElem.srcObject) {
-                alert('Stream not available yet for recording.');
-                return;
+            const remoteAudioElem = document.getElementById('remote-audio');
+            const audioTracks = [];
+            const seenTrackIds = new Set();
+            for (const stream of [remoteAudioElem?.srcObject, videoElem?.srcObject]) {
+                if (!stream) continue;
+                for (const track of stream.getAudioTracks()) {
+                    if (!seenTrackIds.has(track.id)) {
+                        seenTrackIds.add(track.id);
+                        audioTracks.push(track);
+                    }
+                }
             }
 
             const formatSelect = document.getElementById('rec-format-select');
             const chosenFormat = formatSelect ? formatSelect.value : 'mp4';
+            if (chosenFormat === 'wav' && audioTracks.length === 0) {
+                alert('Audio stream not available yet for recording.');
+                return;
+            }
+            if (chosenFormat !== 'wav' && !videoElem?.srcObject) {
+                alert('Stream not available yet for recording.');
+                return;
+            }
             recordedChunks = [];
 
             let mimeType = '';
@@ -1434,7 +1459,6 @@ private:
 
             let streamToRecord;
             try {
-                const audioTracks = videoElem.srcObject.getAudioTracks();
                 if (chosenFormat === 'wav') {
                     streamToRecord = new MediaStream(audioTracks);
                 } else {
@@ -1646,10 +1670,12 @@ const clientId = randomId(10);
     let localMicTrack = null;
     let filteredTrack = null;
     let filterContext = null;
-    let silentAudioTrack = null;
     let audioTransceiver = null;
     let isListening = false;
     let isTalking = false;
+    let talkBusy = false;
+    let browserNoiseFallback = false;
+    let talkNotifyChain = Promise.resolve();
 
     const listenBtn = document.getElementById('listen-btn');
     const talkBtn = document.getElementById('talk-btn');
@@ -1704,7 +1730,15 @@ const clientId = randomId(10);
     bindEarbudVolume('earbud-mic-boost', 100);
 
     function updateNoiseStatus() {
-        if (noiseStatus) noiseStatus.textContent = !isTalking ? 'Talk is off' : filteredTrack ? 'RNNoise active' : 'Unavailable — unfiltered microphone';
+        if (noiseStatus) {
+            noiseStatus.textContent = !isTalking
+                ? 'Talk is off'
+                : filteredTrack
+                    ? 'RNNoise active'
+                    : browserNoiseFallback
+                        ? 'Browser noise suppression'
+                        : 'Unavailable — unfiltered microphone';
+        }
         if (!isTalking || !filteredTrack) {
             if (noiseInput) noiseInput.value = 0;
             if (noiseOutput) noiseOutput.value = 0;
@@ -1717,27 +1751,11 @@ const clientId = randomId(10);
     const LISTEN_MUTED_SVG = '<svg class="icon" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>';
     const LISTEN_LIVE_SVG = '<svg class="icon" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>';
 
-    function getSilentTrack() {
-        if (!silentAudioTrack) {
-            try {
-                const ctx = new (window.AudioContext || window.webkitAudioContext)();
-                const dest = ctx.createMediaStreamDestination();
-                silentAudioTrack = dest.stream.getAudioTracks()[0];
-                if (silentAudioTrack) {
-                    silentAudioTrack.enabled = true;
-                }
-            } catch (e) {
-                console.warn('[Audio] Could not create silent track:', e);
-            }
-        }
-        return silentAudioTrack;
-    }
-
     function getAudioTrackToSend() {
         if (!isTalking) {
-            return getSilentTrack();
+            return null;
         }
-        return filteredTrack || localMicTrack || getSilentTrack();
+        return filteredTrack || localMicTrack || null;
     }
 
     websocket.onopen = () => {
@@ -1875,8 +1893,8 @@ const clientId = randomId(10);
 
         if (audioTransceiver) {
             audioTransceiver.direction = 'sendrecv';
-            const trackToSend = isTalking ? getAudioTrackToSend() : getSilentTrack();
-            if (trackToSend && audioTransceiver.sender) {
+            const trackToSend = isTalking ? getAudioTrackToSend() : null;
+            if (audioTransceiver.sender) {
                 try {
                     await audioTransceiver.sender.replaceTrack(trackToSend);
                 } catch (e) {
@@ -1926,93 +1944,112 @@ const clientId = randomId(10);
         };
     }
 
+    async function enableBrowserNoiseSuppressionFallback() {
+        if (!localMicTrack?.applyConstraints) return;
+        try {
+            await localMicTrack.applyConstraints({ noiseSuppression: true });
+            browserNoiseFallback = true;
+        } catch (e) {
+            console.warn('[Audio] Browser noiseSuppression fallback failed:', e);
+            browserNoiseFallback = false;
+        }
+        updateNoiseStatus();
+    }
+
     // --- CALL-APP TALK BUTTON ---
     async function toggleTalk() {
+        if (talkBusy) return;
         if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
             alert('Microphone requires HTTPS with the MaixCAM certificate authority trusted on this device.');
             return;
         }
-        if (!localStream || !localMicTrack) {
-            if (talkBtn) talkBtn.disabled = true;
-            try {
-                localStream = await navigator.mediaDevices.getUserMedia({
-                    audio: {
-                        echoCancellation: false,
-                        noiseSuppression: false,
-                        autoGainControl: false
-                    },
-                    video: false
-                });
-
-                localMicTrack = localStream.getAudioTracks()[0];
-                localMicTrack.enabled = true;
+        talkBusy = true;
+        if (talkBtn) talkBtn.disabled = true;
+        try {
+            if (!localStream || !localMicTrack) {
                 try {
-                    filterContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
-                    if (filterContext.sampleRate !== 48000) throw new Error('48 kHz audio unavailable');
-                    await filterContext.audioWorklet.addModule('/demo/rnnoise/processor.js');
-                    const source = filterContext.createMediaStreamSource(localStream);
-                    const processor = new AudioWorkletNode(filterContext, 'rnnoise');
-                    noiseProcessor = processor;
-                    processor.port.postMessage({ mix: Number(noiseMix?.value ?? 100) / 100 });
-                    processor.port.onmessage = ({ data }) => {
-                        if (!isTalking || !filteredTrack) return;
-                        const level = rms => Math.max(0, Math.min(1, (20 * Math.log10(Math.max(rms, 0.001)) + 60) / 60));
-                        if (noiseInput) noiseInput.value = level(data.input);
-                        if (noiseOutput) noiseOutput.value = level(data.output);
-                    };
-                    const destination = filterContext.createMediaStreamDestination();
-                    source.connect(processor).connect(destination);
-                    filteredTrack = destination.stream.getAudioTracks()[0];
-                    processor.onprocessorerror = () => {
+                    localStream = await navigator.mediaDevices.getUserMedia({
+                        audio: {
+                            echoCancellation: false,
+                            noiseSuppression: false,
+                            autoGainControl: false
+                        },
+                        video: false
+                    });
+
+                    localMicTrack = localStream.getAudioTracks()[0];
+                    localMicTrack.enabled = true;
+                    browserNoiseFallback = false;
+                    try {
+                        filterContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+                        if (filterContext.sampleRate !== 48000) throw new Error('48 kHz audio unavailable');
+                        await filterContext.audioWorklet.addModule('/demo/rnnoise/processor.js');
+                        const source = filterContext.createMediaStreamSource(localStream);
+                        const processor = new AudioWorkletNode(filterContext, 'rnnoise');
+                        noiseProcessor = processor;
+                        processor.port.postMessage({ mix: Number(noiseMix?.value ?? 100) / 100 });
+                        processor.port.onmessage = ({ data }) => {
+                            if (!isTalking || !filteredTrack) return;
+                            const level = rms => Math.max(0, Math.min(1, (20 * Math.log10(Math.max(rms, 0.001)) + 60) / 60));
+                            if (noiseInput) noiseInput.value = level(data.input);
+                            if (noiseOutput) noiseOutput.value = level(data.output);
+                        };
+                        const destination = filterContext.createMediaStreamDestination();
+                        source.connect(processor).connect(destination);
+                        filteredTrack = destination.stream.getAudioTracks()[0];
+                        processor.onprocessorerror = () => {
+                            filteredTrack = null;
+                            noiseProcessor = null;
+                            console.warn('[Audio] RNNoise failed; falling back to browser noiseSuppression');
+                            enableBrowserNoiseSuppressionFallback();
+                            if (isTalking && audioTransceiver?.sender) audioTransceiver.sender.replaceTrack(localMicTrack).catch(console.warn);
+                        };
+                        await filterContext.resume();
+                    } catch (error) {
+                        console.warn('[Audio] RNNoise unavailable; falling back to browser noiseSuppression:', error);
                         filteredTrack = null;
                         noiseProcessor = null;
-                        updateNoiseStatus();
-                        console.warn('[Audio] RNNoise failed; using original microphone');
-                        if (isTalking && audioTransceiver?.sender) audioTransceiver.sender.replaceTrack(localMicTrack).catch(console.warn);
-                    };
-                    await filterContext.resume();
-                } catch (error) {
-                    console.warn('[Audio] RNNoise unavailable; using original microphone:', error);
-                    filteredTrack = null;
-                    noiseProcessor = null;
-                    if (filterContext) await filterContext.close();
-                    filterContext = null;
+                        if (filterContext) await filterContext.close();
+                        filterContext = null;
+                        await enableBrowserNoiseSuppressionFallback();
+                    }
+                    if (document.hidden) localMicTrack.enabled = false;
+                    else await startTalk();
+                } catch (err) {
+                    console.error('[Audio] Microphone permission error:', err);
+                    alert('Microphone permission required to talk: ' + err.message);
                 }
-                if (document.hidden) localMicTrack.enabled = false;
-                else await startTalk();
-            } catch (err) {
-                console.error('[Audio] Microphone permission error:', err);
-                alert('Microphone permission required to talk: ' + err.message);
-            } finally {
-                if (talkBtn) talkBtn.disabled = false;
+                return;
             }
-            return;
-        }
 
-        if (isTalking) {
-            stopTalk();
-        } else {
-            startTalk();
+            if (isTalking) {
+                await stopTalk();
+            } else {
+                await startTalk();
+            }
+        } finally {
+            talkBusy = false;
+            if (talkBtn) talkBtn.disabled = false;
         }
     }
 
     function notifyTalkState(active) {
-        // 1. WebRTC DataChannel message
         if (dc && dc.readyState === 'open') {
             try {
                 dc.send(JSON.stringify({ type: active ? 'talk-start' : 'talk-stop' }));
+                return;
             } catch (e) {
-                console.warn('[DataChannel] Talk send failed:', e);
+                console.warn('[DataChannel] Talk send failed, falling back to HTTP:', e);
             }
         }
-        // 2. HTTP GET notification (verified 100% reliable 200 OK)
-        fetch('/api/talk?active=' + (active ? '1' : '0')).catch(() => {});
-        // 3. HTTP POST fallback with json body
-        fetch('/api/talk', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ active: active })
-        }).catch(() => {});
+        talkNotifyChain = talkNotifyChain.then(() =>
+            fetch('/api/talk', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ active: active }),
+                keepalive: true
+            }).catch(() => {})
+        );
     }
 
     async function startTalk() {
@@ -2051,12 +2088,11 @@ const clientId = randomId(10);
             localMicTrack.enabled = false;
         }
 
-        const silent = getSilentTrack();
-        if (silent && audioTransceiver && audioTransceiver.sender) {
+        if (audioTransceiver && audioTransceiver.sender) {
             try {
-                await audioTransceiver.sender.replaceTrack(silent);
+                await audioTransceiver.sender.replaceTrack(null);
             } catch (e) {
-                console.warn('[Audio] replaceTrack to silent error:', e);
+                console.warn('[Audio] replaceTrack(null) error:', e);
             }
         }
 
@@ -2273,12 +2309,18 @@ scan();
         });
 
         _server->Get("/demo/rnnoise/", [](const httplib::Request&, httplib::Response& res) {
+            res.headers.erase("Cache-Control");
+            res.set_header("Cache-Control", "public, max-age=86400");
             res.set_content(RNNOISE_DEMO_HTML, "text/html; charset=utf-8");
         });
         _server->Get("/demo/rnnoise/processor.js", [](const httplib::Request&, httplib::Response& res) {
+            res.headers.erase("Cache-Control");
+            res.set_header("Cache-Control", "public, max-age=86400");
             res.set_content(RNNOISE_DEMO_PROCESSOR, "application/javascript; charset=utf-8");
         });
         _server->Get("/demo/rnnoise/rnnoise-sync.js", [](const httplib::Request&, httplib::Response& res) {
+            res.headers.erase("Cache-Control");
+            res.set_header("Cache-Control", "public, max-age=86400");
             res.set_content(RNNOISE_DEMO_MODULE, "application/javascript; charset=utf-8");
         });
 

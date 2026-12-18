@@ -400,8 +400,10 @@ namespace maix::webrtc
         }
 
         const int opus_complexity = g4c4_perf::env_int("MAIX_DIAG_OPUS_COMPLEXITY", 1);
+        const int opus_dtx = g4c4_perf::env_int("MAIX_DIAG_OPUS_DTX", 1);
         opus_encoder_ctl(encoder.get(), OPUS_SET_BITRATE(24000));
         opus_encoder_ctl(encoder.get(), OPUS_SET_COMPLEXITY(opus_complexity));
+        opus_encoder_ctl(encoder.get(), OPUS_SET_DTX(opus_dtx));
 
         auto dsp = param->audio_dsp;
         if (!dsp) {
@@ -430,12 +432,8 @@ namespace maix::webrtc
             if (app::need_exit() || param->status != WEBRTC_RUNNING)
                 return false;
             ++recovery_attempts;
-            const auto now = std::chrono::steady_clock::now();
-            const auto gap_us = std::chrono::duration_cast<
-                std::chrono::microseconds>(now - last_capture).count();
-            const uint64_t lost = static_cast<uint64_t>(gap_us) * 48000 / 1000000
-                                + (dsp ? (dsp->queued_bytes() / sizeof(opus_int16)) * (48000 / rate) : 0);
-            sample_cursor += ((lost + rtp_frame_samples - 1) / rtp_frame_samples) * rtp_frame_samples;
+            const uint64_t queued_rtp_samples =
+                dsp ? (dsp->queued_bytes() / sizeof(opus_int16)) * (48000 / rate) : 0;
             if (dsp) dsp->reset();
             log::warn("G4c resetting stalled Bluetooth PCM, attempt=%u", recovery_attempts);
             try {
@@ -444,7 +442,13 @@ namespace maix::webrtc
                 // disconnect or have not connected yet at service startup.
                 std::this_thread::sleep_for(std::chrono::milliseconds(1500));
                 opus_encoder_ctl(encoder.get(), OPUS_RESET_STATE);
-                last_capture = std::chrono::steady_clock::now();
+                const auto after = std::chrono::steady_clock::now();
+                const auto gap_us = std::chrono::duration_cast<
+                    std::chrono::microseconds>(after - last_capture).count();
+                const uint64_t lost = static_cast<uint64_t>(gap_us) * 48000 / 1000000
+                                    + queued_rtp_samples;
+                sample_cursor += ((lost + rtp_frame_samples - 1) / rtp_frame_samples) * rtp_frame_samples;
+                last_capture = after;
                 return true;
             } catch (const std::exception &e) {
                 log::error("G4c PCM recovery failed: %s", e.what());
@@ -453,7 +457,8 @@ namespace maix::webrtc
         };
 
 
-        log::info("Bluetooth microphone worker started: %d Hz mono (complexity=%d)", rate, opus_complexity);
+        log::info("Bluetooth microphone worker started: %d Hz mono (complexity=%d, dtx=%d)",
+                  rate, opus_complexity, opus_dtx);
         auto& mperf = g4c4_perf::stats().mic;
         uint64_t cpu_prev = g4c4_perf::thread_cpu_ns();
 
@@ -510,7 +515,11 @@ namespace maix::webrtc
             last_capture = std::chrono::steady_clock::now();
             recovery_attempts = 0;
 
-            dsp->ingest_bytes(reinterpret_cast<const uint8_t *>(chunk->data()), n);
+            const size_t dropped_samples =
+                dsp->ingest_bytes(reinterpret_cast<const uint8_t *>(chunk->data()), n);
+            if (dropped_samples > 0) {
+                sample_cursor += static_cast<uint64_t>(dropped_samples) * (48000 / rate);
+            }
 
             while (dsp->has_frame()) {
                 if (!dsp->pop_and_process_frame(pcm.data())) break;
@@ -532,18 +541,23 @@ namespace maix::webrtc
                     mperf.opus_encode_ns.fetch_add(g4c4_perf::mono_ns() - te0, std::memory_order_relaxed);
                     mperf.frames_encoded.fetch_add(1, std::memory_order_relaxed);
 
-                    uint64_t tp0 = g4c4_perf::mono_ns();
-                    if (size > 0 &&
-                        param->webrtc_server->audio_frame_push(
-                            encoded.data(),
-                            static_cast<size_t>(size),
-                            sample_cursor
-                        ) == 0) {
-                        ++sent;
+                    if (opus_dtx && size > 0 && size <= 2) {
+                        // Opus DTX suppressed silence frame: skip RTP transmission while advancing cursor.
+                        ++dropped;
                     } else {
-                        ++failed;
+                        uint64_t tp0 = g4c4_perf::mono_ns();
+                        if (size > 0 &&
+                            param->webrtc_server->audio_frame_push(
+                                encoded.data(),
+                                static_cast<size_t>(size),
+                                sample_cursor
+                            ) == 0) {
+                            ++sent;
+                        } else {
+                            ++failed;
+                        }
+                        mperf.webrtc_push_ns.fetch_add(g4c4_perf::mono_ns() - tp0, std::memory_order_relaxed);
                     }
-                    mperf.webrtc_push_ns.fetch_add(g4c4_perf::mono_ns() - tp0, std::memory_order_relaxed);
                 } else {
                     ++dropped;
                 }

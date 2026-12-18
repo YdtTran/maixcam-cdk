@@ -1,7 +1,6 @@
 #pragma once
 
 #include <alsa/asoundlib.h>
-#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstdint>
@@ -14,7 +13,6 @@
 // resampling overhead while keeping the 48 kHz WebRTC RTP clock unchanged.
 class G4c4BtCapture final {
 public:
-    static constexpr int64_t PERIODIC_FLUSH_MS = 5000;
     static constexpr unsigned int DEFAULT_RATE = 8000;
     static constexpr size_t DEFAULT_FRAME_SAMPLES = 160;
 
@@ -62,7 +60,6 @@ public:
             fail("configure", result);
         }
         std::fprintf(stderr, "[Bluetooth microphone] Opened %s (%u Hz mono S16_LE)\n", device, rate);
-        last_flush_ = std::chrono::steady_clock::now();
     }
 
     const std::vector<int16_t>& read() {
@@ -84,16 +81,6 @@ public:
             if (result < 0) fail("read", result);
             return mono_;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_flush_).count() >= PERIODIC_FLUSH_MS) {
-            last_flush_ = now;
-            // Drain any stale queued periods in the non-blocking ALSA buffer, keeping the newest chunk.
-            for (int i = 0; i < 4; ++i) {
-                const snd_pcm_sframes_t newer = snd_pcm_readi(pcm_, input, req);
-                if (newer <= 0) break;
-                count = newer;
-            }
-        }
         mono_.assign(input, input + count);
         return mono_;
     }
@@ -110,6 +97,5 @@ private:
     unsigned int rate_ = DEFAULT_RATE;
     size_t frame_samples_ = DEFAULT_FRAME_SAMPLES;
     snd_pcm_t *pcm_ = nullptr;
-    std::chrono::steady_clock::time_point last_flush_{};
     std::vector<int16_t> mono_;
 };

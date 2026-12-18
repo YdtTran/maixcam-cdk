@@ -1183,11 +1183,20 @@
                     };
                     request.onsuccess = () => {
                         const database = request.result;
-                        database.onversionchange = () => database.close();
+                        database.onversionchange = () => {
+                            database.close();
+                            recordingDatabasePromise = null;
+                        };
                         resolve(database);
                     };
-                    request.onerror = () => reject(request.error);
-                    request.onblocked = () => reject(new Error('Close other camera tabs and try again.'));
+                    request.onerror = () => {
+                        recordingDatabasePromise = null;
+                        reject(request.error);
+                    };
+                    request.onblocked = () => {
+                        recordingDatabasePromise = null;
+                        reject(new Error('Close other camera tabs and try again.'));
+                    };
                 });
             }
             return recordingDatabasePromise;
@@ -1344,13 +1353,29 @@
                 navigator.storage.persist().catch(() => {});
             }
             const videoElem = document.getElementById('video');
-            if (!videoElem.srcObject) {
-                alert('Stream not available yet for recording.');
-                return;
+            const remoteAudioElem = document.getElementById('remote-audio');
+            const audioTracks = [];
+            const seenTrackIds = new Set();
+            for (const stream of [remoteAudioElem?.srcObject, videoElem?.srcObject]) {
+                if (!stream) continue;
+                for (const track of stream.getAudioTracks()) {
+                    if (!seenTrackIds.has(track.id)) {
+                        seenTrackIds.add(track.id);
+                        audioTracks.push(track);
+                    }
+                }
             }
 
             const formatSelect = document.getElementById('rec-format-select');
             const chosenFormat = formatSelect ? formatSelect.value : 'mp4';
+            if (chosenFormat === 'wav' && audioTracks.length === 0) {
+                alert('Audio stream not available yet for recording.');
+                return;
+            }
+            if (chosenFormat !== 'wav' && !videoElem?.srcObject) {
+                alert('Stream not available yet for recording.');
+                return;
+            }
             recordedChunks = [];
 
             let mimeType = '';
@@ -1387,7 +1412,6 @@
 
             let streamToRecord;
             try {
-                const audioTracks = videoElem.srcObject.getAudioTracks();
                 if (chosenFormat === 'wav') {
                     streamToRecord = new MediaStream(audioTracks);
                 } else {

@@ -68,17 +68,16 @@ public:
     G4c4OpusRx& operator=(const G4c4OpusRx&) = delete;
 
     void set_talk_state(bool active) {
-        const bool prev = talk_active_.exchange(active, std::memory_order_seq_cst);
-        if (prev != active) {
-            if (active) {
-                talk_on_events_.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                talk_off_events_.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            const bool prev = talk_active_.exchange(active, std::memory_order_seq_cst);
+            if (prev != active) {
+                if (active) {
+                    talk_on_events_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    talk_off_events_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             if (!active) {
                 // Immediate invalidation: drop pending Opus packets
                 talk_off_dropped_packets_.fetch_add(queue_.size(), std::memory_order_relaxed);
@@ -87,6 +86,7 @@ public:
                 need_decoder_reset_ = true;
             }
         }
+        cv_.notify_one();
         if (playback_) {
             playback_->set_talk_active(active);
         }
@@ -222,9 +222,15 @@ private:
 
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait_for(lock, std::chrono::milliseconds(250), [this] {
-                    return stopping_ || !queue_.empty() || need_decoder_reset_;
-                });
+                if (!talk_active_.load(std::memory_order_relaxed) && !need_decoder_reset_ && queue_.empty()) {
+                    cv_.wait(lock, [this] {
+                        return stopping_ || talk_active_.load(std::memory_order_relaxed) || !queue_.empty() || need_decoder_reset_;
+                    });
+                } else {
+                    cv_.wait_for(lock, std::chrono::milliseconds(250), [this] {
+                        return stopping_ || !queue_.empty() || need_decoder_reset_;
+                    });
+                }
 
                 if (stopping_) break;
 
