@@ -11,12 +11,14 @@
 #endif
 
 #include <thread>
+#include <mutex>
 #include <atomic>
 #include <functional>
 #include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <vector>
+#include <algorithm>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdexcept>
@@ -2474,27 +2476,55 @@ scan();
         });
 
         _server->Get("/api/wifi/scan", [json_esc, run_cmd](const httplib::Request&, httplib::Response& res) {
-            std::string out = run_cmd("iw dev wlan0 scan ap-force 2>/dev/null || iw dev wlan0 scan 2>/dev/null");
-            std::vector<std::string> ssids;
-            size_t p = 0;
-            while ((p = out.find("SSID: ", p)) != std::string::npos) {
-                p += 6;
-                size_t e = out.find('\n', p);
-                std::string s = out.substr(p, e == std::string::npos ? std::string::npos : e - p);
-                while (!s.empty() && (s.back() == '\r' || s.back() == ' ')) s.pop_back();
-                if (!s.empty() && s.find("\\x00") == std::string::npos) {
-                    bool dup = false;
-                    for (const auto& x : ssids) if (x == s) { dup = true; break; }
-                    if (!dup) {
-                        ssids.push_back(s);
-                        if (ssids.size() >= 20) break;
+            std::string out = run_cmd("iw dev wlan1 scan 2>/dev/null");
+            if (out.empty()) {
+                out = run_cmd("iw dev wlan0 scan ap-force 2>/dev/null || iw dev wlan0 scan 2>/dev/null");
+            }
+            {
+                std::ifstream pf("/run/maixcam-prescan.txt");
+                if (pf) {
+                    std::string pre((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+                    if (!pre.empty()) {
+                        if (!out.empty()) out.push_back('\n');
+                        out += pre;
                     }
                 }
             }
+            std::vector<std::pair<std::string, int>> entries;
+            int cur_sig = -999;
+            size_t p = 0;
+            while (p < out.size()) {
+                size_t e = out.find('\n', p);
+                std::string line = out.substr(p, e == std::string::npos ? std::string::npos : e - p);
+                p = (e == std::string::npos) ? out.size() : e + 1;
+                if (line.rfind("BSS ", 0) == 0) {
+                    cur_sig = -999;
+                } else if (auto sp = line.find("signal: "); sp != std::string::npos) {
+                    cur_sig = std::atoi(line.c_str() + sp + 8);
+                } else if (auto kp = line.find("SSID: "); kp != std::string::npos) {
+                    std::string s = line.substr(kp + 6);
+                    while (!s.empty() && (s.back() == '\r' || s.back() == ' ')) s.pop_back();
+                    if (!s.empty() && s.find("\\x00") == std::string::npos) {
+                        bool updated = false;
+                        for (auto& x : entries) {
+                            if (x.first == s) {
+                                if (cur_sig > x.second) x.second = cur_sig;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated) entries.emplace_back(std::move(s), cur_sig);
+                    }
+                }
+            }
+            std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+                return a.second > b.second;
+            });
+            if (entries.size() > 50) entries.resize(50);
             std::string body = "{\"ssids\":[";
-            for (size_t i = 0; i < ssids.size(); ++i) {
+            for (size_t i = 0; i < entries.size(); ++i) {
                 if (i) body += ',';
-                body += "\"" + json_esc(ssids[i]) + "\"";
+                body += "\"" + json_esc(entries[i].first) + "\"";
             }
             body += "]}";
             res.set_content(body, "application/json; charset=utf-8");
@@ -2543,31 +2573,34 @@ scan();
                 }
                 return o;
             };
-            const char* tmp_path = "/etc/wpa_supplicant.conf.tmp";
-            const char* dst_path = "/etc/wpa_supplicant.conf";
+            const char* tmp_path = "/run/maixcam-wpa.conf.tmp";
+            const char* dst_path = "/run/maixcam-wpa.conf";
             {
-                std::ofstream f(tmp_path, std::ios::trunc);
-                if (!f) {
+                static std::mutex wpa_mu;
+                std::lock_guard<std::mutex> lk(wpa_mu);
+                {
+                    std::ofstream f(tmp_path, std::ios::trunc);
+                    if (!f) {
+                        res.status = 500;
+                        res.set_content("{\"ok\":false,\"error\":\"Failed to write wpa_supplicant.conf\"}", "application/json; charset=utf-8");
+                        return;
+                    }
+                    f << "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n\nnetwork={\n"
+                      << "\tssid=\"" << wpa_esc(ssid) << "\"\n";
+                    if (pass.empty()) {
+                        f << "\tkey_mgmt=NONE\n";
+                    } else {
+                        f << "\tpsk=\"" << wpa_esc(pass) << "\"\n";
+                    }
+                    f << "}\n";
+                }
+                chmod(tmp_path, 0600);
+                if (std::rename(tmp_path, dst_path) != 0) {
                     res.status = 500;
-                    res.set_content("{\"ok\":false,\"error\":\"Failed to write wpa_supplicant.conf\"}", "application/json; charset=utf-8");
+                    res.set_content("{\"ok\":false,\"error\":\"Failed to commit wpa_supplicant.conf\"}", "application/json; charset=utf-8");
                     return;
                 }
-                f << "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n\nnetwork={\n"
-                  << "\tssid=\"" << wpa_esc(ssid) << "\"\n";
-                if (pass.empty()) {
-                    f << "\tkey_mgmt=NONE\n";
-                } else {
-                    f << "\tpsk=\"" << wpa_esc(pass) << "\"\n";
-                }
-                f << "}\n";
             }
-            chmod(tmp_path, 0600);
-            if (std::rename(tmp_path, dst_path) != 0) {
-                res.status = 500;
-                res.set_content("{\"ok\":false,\"error\":\"Failed to commit wpa_supplicant.conf\"}", "application/json; charset=utf-8");
-                return;
-            }
-            sync();
             res.set_content("{\"ok\":true,\"message\":\"Connecting to " + json_esc(ssid) + "\"}", "application/json; charset=utf-8");
             std::thread([]() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
