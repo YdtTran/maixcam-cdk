@@ -138,18 +138,16 @@ public:
                 } else {
                     const std::string &str = std::get<std::string>(data);
                     MAIX_WEBRTC_LOG("Received string message: %s\n", str.c_str());
-                    if (_audio_rx) {
-                        if (str.find("talk-stop") != std::string::npos ||
-                            str.find("\"talk\":false") != std::string::npos ||
-                            str.find("talk-off") != std::string::npos ||
-                            str == "talk:0") {
-                            _audio_rx->set_talk_state(false);
-                        } else if (str.find("talk-start") != std::string::npos ||
-                                   str.find("\"talk\":true") != std::string::npos ||
-                                   str.find("talk-on") != std::string::npos ||
-                                   str == "talk:1") {
-                            _audio_rx->set_talk_state(true);
-                        }
+                    if (str.find("talk-stop") != std::string::npos ||
+                        str.find("\"talk\":false") != std::string::npos ||
+                        str.find("talk-off") != std::string::npos ||
+                        str == "talk:0") {
+                        set_talk_state(false);
+                    } else if (str.find("talk-start") != std::string::npos ||
+                               str.find("\"talk\":true") != std::string::npos ||
+                               str.find("talk-on") != std::string::npos ||
+                               str == "talk:1") {
+                        set_talk_state(true);
                     }
                 }
             });
@@ -269,18 +267,16 @@ public:
                     } else {
                         auto str = std::get<std::string>(data);
                         MAIX_WEBRTC_LOG("Data channel received: %s\n", str.c_str());
-                        if (_audio_rx) {
-                            if (str.find("talk-stop") != std::string::npos ||
-                                str.find("\"talk\":false") != std::string::npos ||
-                                str.find("talk-off") != std::string::npos ||
-                                str == "talk:0") {
-                                _audio_rx->set_talk_state(false);
-                            } else if (str.find("talk-start") != std::string::npos ||
-                                       str.find("\"talk\":true") != std::string::npos ||
-                                       str.find("talk-on") != std::string::npos ||
-                                       str == "talk:1") {
-                                _audio_rx->set_talk_state(true);
-                            }
+                        if (str.find("talk-stop") != std::string::npos ||
+                            str.find("\"talk\":false") != std::string::npos ||
+                            str.find("talk-off") != std::string::npos ||
+                            str == "talk:0") {
+                            set_talk_state(false);
+                        } else if (str.find("talk-start") != std::string::npos ||
+                                   str.find("\"talk\":true") != std::string::npos ||
+                                   str.find("talk-on") != std::string::npos ||
+                                   str == "talk:1") {
+                            set_talk_state(true);
                         }
                     }
                 });
@@ -364,7 +360,10 @@ public:
         constexpr rtc::SSRC audio_ssrc = 2;  // video SSRC is 1
         constexpr uint8_t opus_pt = 97;
         auto audio = rtc::Description::Audio("audio", rtc::Description::Direction::SendRecv);
-        audio.addOpusCodec(opus_pt);
+        audio.addOpusCodec(
+            opus_pt,
+            "minptime=10;maxptime=40;maxplaybackrate=8000;sprop-maxcapturerate=8000;maxaveragebitrate=24000;stereo=0;sprop-stereo=0"
+        );
         audio.addSSRC(audio_ssrc, "audio-stream", "stream1", "audio-stream");
         _audio_track = _peer_connection->addTrack(audio);
         if (_audio_track) {
@@ -520,9 +519,13 @@ public:
     }
 
     void set_talk_state(bool active) {
-        std::lock_guard<std::mutex> lock(_media_mutex);
-        if (_audio_rx) {
-            _audio_rx->set_talk_state(active);
+        std::shared_ptr<G4c4OpusRx> rx;
+        {
+            std::lock_guard<std::mutex> lock(_media_mutex);
+            rx = _audio_rx;
+        }
+        if (rx) {
+            rx->set_talk_state(active);
         }
     }
 

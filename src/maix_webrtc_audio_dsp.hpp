@@ -58,18 +58,21 @@ public:
         last_flush_ = std::chrono::steady_clock::now();
     }
 
-    void ingest_bytes(const void *data, size_t bytes) {
-        if (!data || bytes == 0) return;
+    size_t ingest_bytes(const void *data, size_t bytes) {
+        if (!data || bytes == 0) return 0;
         size_t samples_in = bytes / sizeof(int16_t);
         const auto *src = static_cast<const int16_t *>(data);
+        size_t dropped_samples = 0;
         std::lock_guard<std::mutex> lock(mutex_);
         if (samples_in > max_accumulator_samples_) {
+            dropped_samples += accumulator_.size() + (samples_in - max_accumulator_samples_);
             src += samples_in - max_accumulator_samples_;
             samples_in = max_accumulator_samples_;
             accumulator_.clear();
             overflow_count_.fetch_add(1, std::memory_order_relaxed);
         } else if (accumulator_.size() + samples_in > max_accumulator_samples_) {
             const size_t drop = accumulator_.size() + samples_in - max_accumulator_samples_;
+            dropped_samples += drop;
             accumulator_.erase(accumulator_.begin(), accumulator_.begin() + drop);
             overflow_count_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -80,10 +83,12 @@ public:
             last_flush_ = now;
             if (accumulator_.size() >= frame_samples_ * 2) {
                 const size_t drop = ((accumulator_.size() / frame_samples_) - 1) * frame_samples_;
+                dropped_samples += drop;
                 accumulator_.erase(accumulator_.begin(), accumulator_.begin() + drop);
                 overflow_count_.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        return dropped_samples;
     }
 
     bool has_frame() {

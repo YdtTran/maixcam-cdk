@@ -1,6 +1,8 @@
 #pragma once
 
 #include <alsa/asoundlib.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -12,7 +14,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <vector>
 #include "g4c4_perf.hpp"
 
 /**
@@ -36,6 +37,7 @@ public:
     static constexpr int64_t PERIODIC_FLUSH_MS = 5000;
     static constexpr unsigned int SAMPLE_RATE = 48000;
     static constexpr unsigned int CHANNELS = 2;
+    static constexpr size_t MAX_CHUNK_SAMPLES = 960 * 2;
 
     struct Stats {
         unsigned sample_rate = 0;
@@ -137,24 +139,34 @@ public:
             last_periodic_flush_ = now;
         } else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_periodic_flush_).count() >= PERIODIC_FLUSH_MS) {
             last_periodic_flush_ = now;
-            if (queue_.size() >= FLUSH_KEEP_FRAMES) {
-                const size_t drop = queue_.size() - (FLUSH_KEEP_FRAMES - 1);
+            if (queue_.size() > FLUSH_KEEP_FRAMES) {
+                const size_t drop = queue_.size() - FLUSH_KEEP_FRAMES;
                 for (size_t i = 0; i < drop; ++i) queue_.pop_front();
                 dropped_overflow_.fetch_add(drop, std::memory_order_relaxed);
             }
         }
 
-        // Deterministic overflow policy: drop oldest frame to prevent latency buildup
-        if (queue_.size() >= MAX_QUEUE_FRAMES) {
-            queue_.pop_front();
-            dropped_overflow_.fetch_add(1, std::memory_order_relaxed);
+        const size_t max_frames_per_chunk = MAX_CHUNK_SAMPLES / channels_;
+        const int16_t* src = pcm;
+        size_t remaining_frames = num_frames;
+        while (remaining_frames > 0) {
+            const size_t frames_this_chunk = std::min(remaining_frames, max_frames_per_chunk);
+
+            // Deterministic overflow policy: drop oldest frame to prevent latency buildup
+            if (queue_.size() >= MAX_QUEUE_FRAMES) {
+                queue_.pop_front();
+                dropped_overflow_.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            Chunk chunk;
+            std::memcpy(chunk.samples.data(), src, frames_this_chunk * channels_ * sizeof(int16_t));
+            chunk.num_frames = frames_this_chunk;
+
+            queue_.push_back(chunk);
+            src += frames_this_chunk * channels_;
+            remaining_frames -= frames_this_chunk;
         }
 
-        Chunk chunk;
-        chunk.samples.assign(pcm, pcm + (num_frames * channels_));
-        chunk.num_frames = num_frames;
-
-        queue_.push_back(std::move(chunk));
         const size_t qsize = queue_.size();
         current_queue_depth_.store(qsize, std::memory_order_relaxed);
 
@@ -210,7 +222,7 @@ public:
 
 private:
     struct Chunk {
-        std::vector<int16_t> samples;
+        std::array<int16_t, MAX_CHUNK_SAMPLES> samples{};
         size_t num_frames = 0;
     };
 
@@ -244,7 +256,7 @@ private:
         }
 
         // BlueALSA needs time to negotiate D-Bus state
-        for (int retry = 0; retry < 6; ++retry) {
+        for (int retry = 0; retry < 6 && !stopping_; ++retry) {
             if (native_sco_) {
                 snd_pcm_hw_params_t* hw = nullptr;
                 snd_pcm_hw_params_alloca(&hw);
@@ -276,16 +288,19 @@ private:
                                          120000); // 120ms latency buffer
             }
             if (err == -EBUSY || err == -EAGAIN) {
+                if (stopping_) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
             break;
         }
-        if (err < 0) {
-            last_open_error_ = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::seconds>(last_open_error_ - last_log_error_).count() >= 3) {
-                std::fprintf(stderr, "[G4c4 BT Playback] snd_pcm_set_params failed: %s\n", snd_strerror(err));
-                last_log_error_ = last_open_error_;
+        if (stopping_ || err < 0) {
+            if (!stopping_) {
+                last_open_error_ = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::seconds>(last_open_error_ - last_log_error_).count() >= 3) {
+                    std::fprintf(stderr, "[G4c4 BT Playback] snd_pcm_set_params failed: %s\n", snd_strerror(err));
+                    last_log_error_ = last_open_error_;
+                }
             }
             snd_pcm_close(pcm_handle_);
             pcm_handle_ = nullptr;
@@ -331,7 +346,8 @@ private:
                     });
                 } else {
                     cv_.wait_for(lock, std::chrono::milliseconds(20), [this] {
-                        return stopping_ || !queue_.empty() || need_pcm_drop_;
+                        return stopping_ || need_pcm_drop_ ||
+                               (talk_active_ && (is_prebuffering_ ? queue_.size() >= 2 : !queue_.empty()));
                     });
                 }
 
@@ -359,8 +375,9 @@ private:
                             std::chrono::steady_clock::now() - last_enqueue_).count() <= 500) {
                         // Active SCO Talk session packet gap: feed 20ms silence (160 samples)
                         // to keep the 80ms buffer clocked without underrunning.
-                        chunk.samples.assign(sample_rate_ / 50 * channels_, 0);
-                        chunk.num_frames = sample_rate_ / 50;
+                        const size_t silence_frames = sample_rate_ / 50;
+                        std::fill_n(chunk.samples.data(), silence_frames * channels_, 0);
+                        chunk.num_frames = silence_frames;
                     } else {
                         continue;
                     }
